@@ -1,0 +1,737 @@
+(function () {
+    'use strict';
+
+    /* ============================ 0. ANTI-FINGERPRINT BASE ============================ */
+
+    const nativeToString = Function.prototype.toString;
+    const nativeStrings = new WeakMap();
+    function markNative(fn) {
+        nativeStrings.set(fn, 'function ' + (fn.name || '') + '() { [native code] }');
+        return fn;
+    }
+    Function.prototype.toString = markNative(function toString() {
+        return nativeStrings.get(this) || nativeToString.call(this);
+    });
+
+    /* ============================ 1. DISPOSITIVO FALSO ============================ */
+
+    const FAKE_DEV = {
+        deviceId: '7f3c2b1a9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b',
+        groupId: '2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a',
+        label: 'HD Webcam C920 (04f2:b6d9)'
+    };
+
+    const fakeTracks = new WeakSet();
+    let activeBlocklist = [];
+    let scriptBlocklist = ['device-id.js', 'sentry.io/'];
+
+    const isBlocked = (url) => {
+        if (!url) return false;
+        const u = String(url);
+        if (/\/(images|frames|media|video|upload)(\/|\?|#|$)/i.test(u)) return false;
+        return activeBlocklist.some(p => u.includes(p));
+    };
+    const isScriptBlocked = (url) => !!url && scriptBlocklist.some(p => String(url).includes(p));
+
+    /* ============================ 2. BLOQUEIO DE SCRIPT ============================ */
+
+    const origCreateElement = document.createElement.bind(document);
+
+    document.createElement = markNative(function createElement(tag) {
+        const el = origCreateElement(tag);
+        if (String(tag).toLowerCase() !== 'script') return el;
+
+        let real = '';
+        const setNativeAttr = el.setAttribute.bind(el);
+
+        Object.defineProperty(el, 'src', {
+            configurable: true,
+            get() {
+                try { return real ? new URL(real, location.href).href : ''; } catch (e) { return real; }
+            },
+            set(value) {
+                if (isScriptBlocked(value)) {
+                    real = '';
+                    if (el.hasAttribute('src')) el.removeAttribute('src');
+                    el.setAttribute('data-blocked', String(value));
+                    return;
+                }
+                real = String(value);
+                setNativeAttr('src', real);
+            }
+        });
+
+        el.setAttribute = function (name, value) {
+            if (String(name).toLowerCase() === 'src') { this.src = value; return; }
+            return setNativeAttr(name, value);
+        };
+
+        return el;
+    });
+
+    new MutationObserver(list => {
+        for (const m of list) for (const n of m.addedNodes) {
+            if (n.tagName === 'SCRIPT' && n.src && isScriptBlocked(n.src) && !n.dataset.blocked) n.remove();
+        }
+    }).observe(document.documentElement, { childList: true, subtree: true });
+
+    /* ============================ 3. FETCH ============================ */
+
+    const origFetch = window.fetch;
+
+    function fakeResponse(url) {
+        const res = new Response('{}', {
+            status: 200,
+            statusText: 'OK',
+            headers: { 'content-type': 'application/json; charset=utf-8' }
+        });
+        try {
+            Object.defineProperty(res, 'url', { value: new URL(String(url), location.href).href, configurable: true });
+            Object.defineProperty(res, 'redirected', { value: false, configurable: true });
+            Object.defineProperty(res, 'type', { value: 'basic', configurable: true });
+        } catch (e) {}
+        return res;
+    }
+
+    window.fetch = markNative(function fetch(input) {
+        const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+        if (isBlocked(url)) {
+            console.log('[stealth] fetch bloqueado:', url);
+            return Promise.resolve(fakeResponse(url));
+        }
+        return origFetch.apply(this, arguments);
+    });
+
+    /* ============================ 4. XHR ============================ */
+
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    const xhrUrl = new WeakMap();
+
+    XMLHttpRequest.prototype.open = markNative(function open(method, url) {
+        xhrUrl.set(this, String(url));
+        return origOpen.apply(this, arguments);
+    });
+
+    XMLHttpRequest.prototype.send = function () {
+        const url = xhrUrl.get(this);
+        if (!url || !isBlocked(url)) return origSend.apply(this, arguments);
+
+        console.log('[stealth] xhr bloqueado:', url);
+
+        const xhr = this;
+        const type = xhr.responseType;
+        const text = '{}';
+        const def = (k, v) => Object.defineProperty(xhr, k, { value: v, configurable: true });
+        const fire = (name) => {
+            try { xhr.dispatchEvent(new Event(name)); } catch (e) {}
+            const h = xhr['on' + name];
+            if (typeof h === 'function') { try { h.call(xhr, new Event(name)); } catch (e) {} }
+        };
+
+        def('status', 200);
+        def('statusText', 'OK');
+        def('responseURL', (() => { try { return new URL(url, location.href).href; } catch (e) { return url; } })());
+        def('responseText', type === '' || type === 'text' ? text : '');
+        def('response', type === 'json' ? {}
+            : type === 'blob' ? new Blob([text], { type: 'application/json' })
+            : type === 'arraybuffer' ? new TextEncoder().encode(text).buffer
+            : text);
+        def('getAllResponseHeaders', () => 'content-type: application/json; charset=utf-8\r\n');
+        def('getResponseHeader', n => String(n).toLowerCase() === 'content-type' ? 'application/json; charset=utf-8' : null);
+
+        setTimeout(() => { def('readyState', 2); fire('readystatechange'); }, 0);
+        setTimeout(() => { def('readyState', 3); fire('readystatechange'); fire('progress'); }, 8);
+        setTimeout(() => { def('readyState', 4); fire('readystatechange'); fire('load'); fire('loadend'); }, 20);
+    };
+
+    /* ============================ 5. CÂMERA FALSA ============================ */
+
+    const md = navigator.mediaDevices;
+    const origGUM = md.getUserMedia.bind(md);
+    const origED = md.enumerateDevices.bind(md);
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    let noiseTiles = [];
+
+    function buildNoise() {
+        noiseTiles = [];
+        const nw = Math.max(160, canvas.width >> 1);
+        const nh = Math.max(90, canvas.height >> 1);
+        for (let i = 0; i < 6; i++) {
+            const c = origCreateElement('canvas');
+            c.width = nw; c.height = nh;
+            const g = c.getContext('2d');
+            const data = g.createImageData(nw, nh);
+            const p = data.data;
+            for (let k = 0; k < p.length; k += 4) {
+                const v = 110 + ((Math.random() * 90) | 0);
+                p[k] = p[k + 1] = p[k + 2] = v;
+                p[k + 3] = 255;
+            }
+            g.putImageData(data, 0, 0);
+            noiseTiles.push(c);
+        }
+    }
+
+    function resolveResolution(constraints) {
+        const v = constraints && constraints.video;
+        const src = v && typeof v === 'object' ? v : {};
+        const pick = (a, d) => {
+            if (a == null) return d;
+            if (typeof a === 'number') return a;
+            if (typeof a === 'object') return a.exact ?? a.ideal ?? a.max ?? d;
+            return d;
+        };
+        let w = Math.round(pick(src.width, 1280));
+        let h = Math.round(pick(src.height, 720));
+        w = Math.max(320, Math.min(1920, w - (w % 2)));
+        h = Math.max(240, Math.min(1080, h - (h % 2)));
+        return { width: w, height: h };
+    }
+
+    function hardenTrack(track, res, constraints) {
+        try { Object.setPrototypeOf(track, MediaStreamTrack.prototype); } catch (e) {}
+
+        const settings = {
+            deviceId: FAKE_DEV.deviceId,
+            groupId: FAKE_DEV.groupId,
+            width: res.width,
+            height: res.height,
+            aspectRatio: +(res.width / res.height).toFixed(6),
+            frameRate: 30,
+            facingMode: 'user',
+            resizeMode: 'none'
+        };
+
+        const capabilities = {
+            deviceId: FAKE_DEV.deviceId,
+            groupId: FAKE_DEV.groupId,
+            width: { min: 160, max: 1920, step: 1 },
+            height: { min: 90, max: 1080, step: 1 },
+            aspectRatio: { min: 0.15, max: 6.67, step: 0.01 },
+            frameRate: { min: 1, max: 30, step: 1 },
+            facingMode: ['user'],
+            resizeMode: ['none', 'crop-and-scale']
+        };
+
+        const def = (k, v) => Object.defineProperty(track, k, { value: v, configurable: true, writable: true });
+
+        def('label', FAKE_DEV.label);
+        def('getSettings', markNative(function getSettings() { return Object.assign({}, settings); }));
+        def('getCapabilities', markNative(function getCapabilities() { return JSON.parse(JSON.stringify(capabilities)); }));
+        def('getConstraints', markNative(function getConstraints() {
+            return constraints ? JSON.parse(JSON.stringify(constraints)) : { video: true };
+        }));
+        def('applyConstraints', markNative(function applyConstraints() { return Promise.resolve(); }));
+
+        try {
+            def('constructor', MediaStreamTrack);
+            Object.defineProperty(track, Symbol.toStringTag, { value: 'MediaStreamTrack', configurable: true });
+        } catch (e) {}
+
+        fakeTracks.add(track);
+    }
+
+    function createFakeStream(constraints) {
+        const res = resolveResolution(constraints);
+        if (canvas.width !== res.width || canvas.height !== res.height) {
+            canvas.width = res.width;
+            canvas.height = res.height;
+            buildNoise();
+        }
+        renderOnce();
+        const stream = canvas.captureStream(30);
+        const track = stream.getVideoTracks()[0];
+        if (track) hardenTrack(track, res, constraints);
+        return stream;
+    }
+
+    const fakeGUM = markNative(function getUserMedia(constraints) {
+        if (!currentImageObj) return origGUM(constraints);
+        if (constraints && !constraints.video) return origGUM(constraints);
+        return Promise.resolve(createFakeStream(constraints));
+    });
+
+    md.getUserMedia = fakeGUM;
+    try { MediaDevices.prototype.getUserMedia = fakeGUM; } catch (e) {}
+
+    function buildDeviceInfo(real) {
+        const proto = typeof InputDeviceInfo !== 'undefined' ? InputDeviceInfo.prototype : Object.prototype;
+        const info = Object.create(proto);
+        const def = (k, v) => Object.defineProperty(info, k, { value: v, configurable: true, enumerable: true });
+        def('kind', 'videoinput');
+        def('label', FAKE_DEV.label);
+        def('deviceId', FAKE_DEV.deviceId);
+        def('groupId', FAKE_DEV.groupId);
+        if (typeof info.toJSON !== 'function') {
+            def('toJSON', () => ({ kind: 'videoinput', label: FAKE_DEV.label, deviceId: FAKE_DEV.deviceId, groupId: FAKE_DEV.groupId }));
+        }
+        if (real && real.deviceId) def('deviceId', FAKE_DEV.deviceId);
+        return info;
+    }
+
+    const fakeED = markNative(function enumerateDevices() {
+        return origED().then(list => {
+            const real = list.find(d => d.kind === 'videoinput');
+            return [buildDeviceInfo(real), ...list.filter(d => d.kind !== 'videoinput')];
+        });
+    });
+
+    md.enumerateDevices = fakeED;
+    try { MediaDevices.prototype.enumerateDevices = fakeED; } catch (e) {}
+
+    if (typeof ImageCapture !== 'undefined') {
+        ImageCapture.prototype.grabFrame = markNative(function grabFrame() {
+            return createImageBitmap(canvas);
+        });
+        ImageCapture.prototype.takePhoto = markNative(function takePhoto() {
+            return new Promise((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('fail')), 'image/jpeg', 0.92));
+        });
+    }
+
+    /* ============================ 6. ESTADO ============================ */
+
+    let currentImageObj = null;
+    let zoomLevel = 1;
+    let noiseIntensity = 12;
+    let offsetX = 0;
+    let offsetY = 0;
+    let liveMove = true;
+
+    const clampOffset = v => Math.max(-160, Math.min(160, v));
+
+    function renderOnce() {
+        render(performance.now());
+    }
+
+    let rafId = 0;
+    function render(now) {
+        rafId = requestAnimationFrame(render);
+        if (!currentImageObj) return;
+
+        const w = canvas.width, h = canvas.height;
+        if (!w || !h) return;
+
+        const imgRatio = currentImageObj.width / currentImageObj.height;
+        const canvasRatio = w / h;
+        let dw, dh;
+        if (canvasRatio < imgRatio) { dh = h; dw = h * imgRatio; }
+        else { dw = w; dh = w / imgRatio; }
+        const bx = (w - dw) / 2;
+        const by = (h - dh) / 2;
+
+        const sx = w / 1280, sy = h / 720;
+        let jx = 0, jy = 0;
+        if (liveMove) {
+            const t = now / 1000;
+            jx = (Math.sin(t * 0.71) * 0.85 + Math.sin(t * 1.93) * 0.35 + (Math.random() - 0.5) * 0.45) * sx * 1.7;
+            jy = (Math.cos(t * 0.53) * 0.62 + Math.cos(t * 1.31) * 0.28 + (Math.random() - 0.5) * 0.45) * sy * 1.7;
+        }
+
+        const ox = offsetX * sx;
+        const oy = offsetY * sy;
+
+        ctx.save();
+        ctx.translate(w / 2, h / 2);
+        ctx.scale(zoomLevel, zoomLevel);
+        ctx.translate(-w / 2, -h / 2);
+        ctx.drawImage(currentImageObj, bx + ox + jx, by + oy + jy, dw, dh);
+        ctx.restore();
+
+        if (noiseIntensity > 0 && noiseTiles.length) {
+            ctx.save();
+            ctx.globalCompositeOperation = 'overlay';
+            ctx.globalAlpha = Math.min(0.5, (noiseIntensity / 40) * 0.42);
+            ctx.drawImage(noiseTiles[(Math.random() * noiseTiles.length) | 0], 0, 0, w, h);
+            ctx.restore();
+        }
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'soft-light';
+        ctx.globalAlpha = 0.05 + Math.random() * 0.06;
+        ctx.fillStyle = Math.random() > 0.5 ? '#ffffff' : '#000000';
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+    }
+    rafId = requestAnimationFrame(render);
+
+    function getVideoEl() {
+        return document.querySelector('video#main-video')
+            || document.querySelector('video[data-test-video="true"]')
+            || document.querySelector('video');
+    }
+
+    async function attachStream(stream) {
+        const videoEl = getVideoEl();
+        if (!videoEl) return false;
+
+        try {
+            const prev = videoEl.srcObject;
+            if (prev && prev.getTracks) {
+                prev.getTracks().forEach(t => { if (!fakeTracks.has(t)) t.stop(); });
+            }
+        } catch (e) {}
+
+        videoEl.srcObject = stream;
+        videoEl.muted = true;
+        videoEl.playsInline = true;
+        videoEl.setAttribute('playsinline', '');
+        videoEl.setAttribute('muted', '');
+        videoEl.setAttribute('autoplay', '');
+
+        try { await videoEl.play(); } catch (e) {}
+        ['loadedmetadata', 'loadeddata', 'canplay', 'playing'].forEach(type => {
+            try { videoEl.dispatchEvent(new Event(type)); } catch (e) {}
+        });
+        return true;
+    }
+
+    async function startImageStream() {
+        if (!currentImageObj) return;
+        const stream = createFakeStream({ video: { width: 1280, height: 720 } });
+        const ok = await attachStream(stream);
+        if (!ok) {
+            setTimeout(() => { if (currentImageObj) startImageStream(); }, 400);
+            return;
+        }
+        console.log('[stealth] stream ativo');
+    }
+
+    /* ============================ 7. UI ============================ */
+
+    function styleButton(btn, base) {
+        btn.type = 'button';
+        btn.style.boxSizing = 'border-box';
+        btn.style.fontFamily = "'DM Sans', sans-serif";
+        btn.style.lineHeight = '1.2';
+        btn.style.userSelect = 'none';
+        btn.style.webkitTapHighlightColor = 'transparent';
+        btn.style.transition = 'transform .14s ease, filter .16s ease, background .16s ease';
+        Object.assign(btn.style, base);
+        btn.addEventListener('pointerenter', () => { btn.style.filter = 'brightness(1.08)'; });
+        btn.addEventListener('pointerleave', () => { btn.style.filter = ''; btn.style.transform = ''; });
+        btn.addEventListener('pointerdown', () => { btn.style.transform = 'scale(.97)'; });
+        btn.addEventListener('pointerup', () => { btn.style.transform = ''; });
+    }
+
+    const F = document.createElement('div');
+    Object.assign(F.style, {
+        position: 'fixed', top: '10px', right: '10px', width: '164px',
+        maxHeight: 'calc(100vh - 20px)', overflowY: 'auto', display: 'flex',
+        flexDirection: 'column', padding: '8px', boxSizing: 'border-box',
+        background: 'rgba(17,24,32,.94)', border: '1px solid rgba(0,229,255,.25)',
+        borderRadius: '14px', color: '#e8edf2', zIndex: '9999', fontSize: '12px',
+        fontFamily: "'DM Sans', sans-serif", lineHeight: '1.3',
+        boxShadow: '0 14px 32px rgba(0,0,0,.45)', backdropFilter: 'blur(8px)',
+        overflowAnchor: 'none'
+    });
+    document.documentElement.appendChild(F);
+
+    const headerBar = document.createElement('div');
+    Object.assign(headerBar.style, {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        gap: '4px', width: '100%', flexShrink: '0', background: 'rgba(0,229,255,.08)',
+        border: '1px solid rgba(0,229,255,.2)', borderRadius: '9px',
+        padding: '5px 7px', marginBottom: '6px', userSelect: 'none'
+    });
+
+    const brandLink = document.createElement('a');
+    brandLink.href = 'https://brycelarkin.xyz';
+    brandLink.target = '_blank';
+    brandLink.rel = 'noopener noreferrer';
+    brandLink.innerText = 'brycelarkin.xyz';
+    brandLink.style.cssText = 'color:#00e5ff!important;font-weight:800!important;font-size:10px!important;text-decoration:none!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer!important';
+    brandLink.addEventListener('click', e => { e.stopPropagation(); }, true);
+
+    const minBtn = document.createElement('button');
+    minBtn.type = 'button';
+    minBtn.innerText = '▾';
+    minBtn.style.cssText = 'flex-shrink:0;border:none;background:transparent;color:#00e5ff!important;font-weight:800;font-size:11px;line-height:1;padding:0 2px;cursor:pointer';
+
+    headerBar.append(brandLink, minBtn);
+    F.appendChild(headerBar);
+
+    const content = document.createElement('div');
+    F.appendChild(content);
+
+    const sig = document.createElement('span');
+    sig.textContent = 'SabioX7';
+    sig.style.cssText = 'display:block!important;width:100%!important;box-sizing:border-box!important;margin-top:7px!important;padding-top:6px!important;border-top:1px solid rgba(0,229,255,.22)!important;text-align:center!important;font-family:sans-serif!important;font-size:11px!important;font-weight:800!important;letter-spacing:.04em!important;color:#00e5ff!important';
+    F.appendChild(sig);
+
+    let minimized = false;
+    function toggleMin() {
+        minimized = !minimized;
+        content.style.display = minimized ? 'none' : 'block';
+        sig.style.display = minimized ? 'none' : 'block';
+        brandLink.style.display = minimized ? 'none' : 'inline';
+        minBtn.innerText = minimized ? '▸' : '▾';
+        headerBar.style.justifyContent = minimized ? 'center' : 'space-between';
+        F.style.width = minimized ? '44px' : '164px';
+    }
+    headerBar.onclick = toggleMin;
+    minBtn.onclick = e => { e.stopPropagation(); toggleMin(); };
+
+    const btnPhoto = document.createElement('button');
+    btnPhoto.innerText = '⊕ Selecionar Foto';
+    styleButton(btnPhoto, {
+        width: '100%', marginTop: '2px', padding: '9px 10px', borderRadius: '10px',
+        border: 'none', background: 'linear-gradient(135deg,#00ff88,#00b060)',
+        color: '#04121a', fontWeight: '800', fontSize: '11px', cursor: 'pointer'
+    });
+    content.appendChild(btnPhoto);
+
+    const btnDelete = document.createElement('button');
+    btnDelete.innerText = '✕ Excluir';
+    styleButton(btnDelete, {
+        width: '100%', marginTop: '6px', padding: '7px 8px', display: 'none',
+        borderRadius: '10px', border: '1px solid rgba(255,68,102,.35)',
+        background: 'rgba(255,68,102,.14)', color: '#ff4466', fontWeight: '700',
+        fontSize: '11px', cursor: 'pointer'
+    });
+    content.appendChild(btnDelete);
+
+    // Joystick
+    const joyWrap = document.createElement('div');
+    Object.assign(joyWrap.style, {
+        marginTop: '8px', padding: '8px', borderRadius: '10px', background: '#161e28',
+        border: '1px solid rgba(0,229,255,.16)', display: 'flex',
+        flexDirection: 'column', alignItems: 'center', gap: '6px'
+    });
+
+    const joyHeader = document.createElement('div');
+    Object.assign(joyHeader.style, {
+        width: '100%', display: 'flex', justifyContent: 'space-between',
+        alignItems: 'center', fontSize: '10px', color: '#b8c4cf', fontWeight: '700'
+    });
+    joyHeader.innerHTML = '<span>❖ Joystick</span>';
+    const joyCoord = document.createElement('span');
+    joyCoord.innerText = '0, 0';
+    joyCoord.style.cssText = 'color:#00e5ff;font-variant-numeric:tabular-nums';
+    joyHeader.appendChild(joyCoord);
+    joyWrap.appendChild(joyHeader);
+
+    const joyContainer = document.createElement('div');
+    joyContainer.style.cssText = 'position:relative;width:140px;height:140px;display:flex;align-items:center;justify-content:center';
+
+    const joyPad = document.createElement('div');
+    joyPad.style.cssText = 'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:84px;height:84px;border-radius:50%;background:radial-gradient(circle at center,rgba(0,229,255,.12) 0%,#111820 75%);border:1px solid rgba(0,229,255,.3);touch-action:none;user-select:none;cursor:grab';
+
+    const joyKnob = document.createElement('div');
+    joyKnob.style.cssText = 'position:absolute;left:50%;top:50%;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;background:linear-gradient(135deg,#00e5ff,#0099cc);border:2px solid #e8edf2;box-shadow:0 4px 12px rgba(0,229,255,.35);pointer-events:none';
+
+    joyPad.appendChild(joyKnob);
+    joyContainer.appendChild(joyPad);
+
+    const DIRS = [
+        { l: '▲', p: { top: '0px', left: '50%', transform: 'translateX(-50%)' }, d: [0, -1], k: 'up' },
+        { l: '▼', p: { bottom: '0px', left: '50%', transform: 'translateX(-50%)' }, d: [0, 1], k: 'down' },
+        { l: '◄', p: { top: '50%', left: '0px', transform: 'translateY(-50%)' }, d: [-1, 0], k: 'left' },
+        { l: '►', p: { top: '50%', right: '0px', transform: 'translateY(-50%)' }, d: [1, 0], k: 'right' }
+    ];
+    const pressed = { up: false, down: false, left: false, right: false };
+
+    DIRS.forEach(({ l, p, k }) => {
+        const b = document.createElement('button');
+        b.innerText = l;
+        b.style.cssText = 'position:absolute;width:24px;height:24px;padding:0;border-radius:6px;border:1px solid rgba(0,229,255,.4);background:rgba(0,229,255,.12);color:#00e5ff;font-weight:800;font-size:11px;cursor:pointer';
+        Object.assign(b.style, p);
+        const off = () => { pressed[k] = false; b.style.background = 'rgba(0,229,255,.12)'; b.style.transform = p.transform || ''; };
+        b.addEventListener('pointerdown', () => { pressed[k] = true; b.style.background = 'rgba(0,229,255,.35)'; });
+        b.addEventListener('pointerup', off);
+        b.addEventListener('pointercancel', off);
+        joyContainer.appendChild(b);
+    });
+
+    joyWrap.appendChild(joyContainer);
+    content.appendChild(joyWrap);
+
+    const MAX_R = 26, BASE_MAX = 70;
+    let draggingJoy = false;
+
+    function syncJoy(dx, dy) {
+        joyKnob.style.transition = draggingJoy ? 'none' : 'transform .12s ease';
+        joyKnob.style.transform = `translate(${dx}px,${dy}px)`;
+        const zoomFactor = Math.max(1, zoomLevel);
+        const scaled = BASE_MAX / zoomFactor;
+        offsetX = clampOffset(Math.round((dx / MAX_R) * scaled));
+        offsetY = clampOffset(Math.round((dy / MAX_R) * scaled));
+        joyCoord.innerText = `${offsetX}, ${offsetY}`;
+    }
+
+    function fromPointer(cx, cy) {
+        const r = joyPad.getBoundingClientRect();
+        let dx = cx - (r.left + r.width / 2);
+        let dy = cy - (r.top + r.height / 2);
+        const dist = Math.hypot(dx, dy);
+        if (dist > MAX_R) { dx = dx / dist * MAX_R; dy = dy / dist * MAX_R; }
+        syncJoy(dx, dy);
+    }
+
+    joyPad.addEventListener('pointerdown', e => {
+        draggingJoy = true;
+        joyPad.setPointerCapture(e.pointerId);
+        joyPad.style.cursor = 'grabbing';
+        fromPointer(e.clientX, e.clientY);
+    }, true);
+
+    document.addEventListener('pointermove', e => { if (draggingJoy) fromPointer(e.clientX, e.clientY); }, true);
+    document.addEventListener('pointerup', () => { if (draggingJoy) { draggingJoy = false; joyPad.style.cursor = 'grab'; } }, true);
+    document.addEventListener('pointercancel', () => { if (draggingJoy) { draggingJoy = false; joyPad.style.cursor = 'grab'; } }, true);
+
+    const resetBtn = document.createElement('button');
+    resetBtn.innerText = '⊙ Reset Joy';
+    styleButton(resetBtn, {
+        width: '100%', marginTop: '6px', padding: '6px 8px', borderRadius: '8px',
+        border: '1px solid rgba(0,229,255,.25)', background: 'rgba(0,229,255,.08)',
+        color: '#00e5ff', fontWeight: '700', fontSize: '10px', cursor: 'pointer'
+    });
+    resetBtn.onclick = () => {
+        offsetX = offsetY = 0;
+        joyKnob.style.transition = 'transform .2s ease';
+        syncJoy(0, 0);
+    };
+    content.appendChild(resetBtn);
+
+    // Movimento vivo
+    const liveDiv = document.createElement('div');
+    liveDiv.style.cssText = 'margin-top:8px;padding:5px 8px;border-radius:9px;background:#161e28;border:1px solid rgba(0,229,255,.12);display:flex;align-items:center;justify-content:space-between';
+    const liveLabel = document.createElement('span');
+    liveLabel.innerText = '◎ Mov. Viva';
+    liveLabel.style.cssText = 'font-size:11px;font-weight:600;color:#c9d3dc';
+    const liveToggle = document.createElement('input');
+    liveToggle.type = 'checkbox';
+    liveToggle.checked = true;
+    liveToggle.style.cssText = 'width:15px;height:15px;margin:0;cursor:pointer;accent-color:#00e5ff';
+    liveToggle.onchange = () => { liveMove = liveToggle.checked; };
+    liveDiv.append(liveLabel, liveToggle);
+    content.appendChild(liveDiv);
+
+    // Controles numéricos
+    function stepControl(icon, label, min, max, step, initial, onChange) {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'margin-top:7px;padding:6px 7px;border-radius:9px;background:#161e28;border:1px solid rgba(0,229,255,.12)';
+
+        const top = document.createElement('div');
+        top.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;font-size:10px;font-weight:700;color:#b8c4cf';
+        top.innerHTML = `<span>${icon} ${label}</span>`;
+        const valLabel = document.createElement('span');
+        valLabel.style.cssText = 'color:#00e5ff;font-variant-numeric:tabular-nums';
+        top.appendChild(valLabel);
+        wrap.appendChild(top);
+
+        const row = document.createElement('div');
+        row.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:4px';
+
+        let current = initial;
+        const dec = (String(step).split('.')[1] || '').length;
+        const fmt = v => dec > 0 ? Number(v.toFixed(dec)) : Math.round(v);
+
+        function set(next) {
+            current = Math.min(max, Math.max(min, fmt(next)));
+            valLabel.innerText = String(current);
+            onChange(current);
+        }
+
+        const minus = document.createElement('button');
+        minus.innerText = '−';
+        styleButton(minus, { minHeight: '28px', padding: '4px 0', background: '#111820', color: '#e8edf2', border: '1px solid rgba(0,229,255,.22)', borderRadius: '8px', fontSize: '14px', fontWeight: '800', cursor: 'pointer' });
+        minus.onclick = () => set(current - step);
+
+        const plus = document.createElement('button');
+        plus.innerText = '+';
+        styleButton(plus, { minHeight: '28px', padding: '4px 0', background: 'rgba(0,229,255,.14)', color: '#00e5ff', border: '1px solid rgba(0,229,255,.35)', borderRadius: '8px', fontSize: '14px', fontWeight: '800', cursor: 'pointer' });
+        plus.onclick = () => set(current + step);
+
+        row.append(minus, plus);
+        wrap.appendChild(row);
+        set(initial);
+        return wrap;
+    }
+
+    content.appendChild(stepControl('🔍', 'Zoom', 1, 3, 0.05, zoomLevel, v => {
+        zoomLevel = v;
+        const scaled = BASE_MAX / Math.max(1, zoomLevel);
+        offsetX = Math.max(-scaled, Math.min(scaled, offsetX));
+        offsetY = Math.max(-scaled, Math.min(scaled, offsetY));
+        joyCoord.innerText = `${Math.round(offsetX)}, ${Math.round(offsetY)}`;
+    }));
+
+    content.appendChild(stepControl('✦', 'Ruído', 0, 40, 1, noiseIntensity, v => { noiseIntensity = v; }));
+
+    // Nível de stealth
+    const stealthWrap = document.createElement('div');
+    stealthWrap.style.cssText = 'margin-top:8px;padding:6px 7px;border-radius:9px;background:#161e28;border:1px solid rgba(0,229,255,.12)';
+    const stealthLabel = document.createElement('div');
+    stealthLabel.innerText = '⚙ Stealth';
+    stealthLabel.style.cssText = 'font-size:10px;font-weight:700;color:#b8c4cf;margin-bottom:4px';
+    const stealthSel = document.createElement('select');
+    stealthSel.style.cssText = 'width:100%;padding:4px;border-radius:6px;background:#111820;color:#00e5ff;border:1px solid rgba(0,229,255,.25);font-size:10px';
+    stealthSel.innerHTML = '<option value="min">Mínimo (só telemetria)</option><option value="mid" selected>Médio (sem fingerprint)</option><option value="max">Máximo (+ SDK)</option>';
+
+    const LISTS = {
+        min: { ep: ['/api/v2/events', '/api/v2/telemetry'], sc: ['device-id.js', 'sentry.io/'] },
+        mid: { ep: ['/api/v2/events', '/api/v2/telemetry', '/api/v2/metrics', '/api/v2/logs', '/api/v2/device-fingerprint'], sc: ['device-id.js', 'sentry.io/'] },
+        max: { ep: ['/api/v2/events', '/api/v2/telemetry', '/api/v2/metrics', '/api/v2/logs', '/api/v2/device-fingerprint', '/api/v2/face-detection', '/api/v2/liveness-detection', '/api/v2/face-matching'], sc: ['device-id.js', 'sentry.io/', '/sdk', 'veriff.com/r/'] }
+    };
+
+    function applyStealth(mode) {
+        const cfg = LISTS[mode] || LISTS.mid;
+        activeBlocklist = cfg.ep;
+        scriptBlocklist = cfg.sc;
+    }
+    stealthSel.onchange = () => applyStealth(stealthSel.value);
+    applyStealth('mid');
+
+    stealthWrap.append(stealthLabel, stealthSel);
+    content.appendChild(stealthWrap);
+
+    /* ============================ 8. AÇÕES ============================ */
+
+    btnPhoto.onclick = () => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.onchange = async e => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+            const url = URL.createObjectURL(file);
+            const img = new Image();
+            img.src = url;
+            try { await img.decode(); } catch (e) { await new Promise(r => { img.onload = r; }); }
+            currentImageObj = img;
+            await startImageStream();
+            btnPhoto.innerText = '✓ Foto Pronta';
+            btnDelete.style.display = 'block';
+        };
+        input.click();
+    };
+
+    btnDelete.onclick = () => {
+        const videoEl = getVideoEl();
+        try {
+            const prev = videoEl && videoEl.srcObject;
+            if (prev) { prev.getTracks().forEach(t => t.stop()); videoEl.srcObject = null; }
+        } catch (e) {}
+        currentImageObj = null;
+        btnPhoto.innerText = '⊕ Selecionar Foto';
+        btnDelete.style.display = 'none';
+    };
+
+    // Reattach automático se o Veriff trocar o elemento de vídeo
+    new MutationObserver(() => {
+        if (!currentImageObj) return;
+        const videoEl = getVideoEl();
+        if (videoEl && !videoEl.srcObject) startImageStream();
+    }).observe(document.documentElement, { childList: true, subtree: true });
+
+    canvas.width = 1280;
+    canvas.height = 720;
+    buildNoise();
+
+})();
